@@ -15,6 +15,7 @@ CHARACTERISTIC_HANDLE = 0x0011
 FINGERBOT_USB_PRODUCT = "FGB01-Dongle"
 SCAN_SECONDS = 10
 STATUS_SIZE = 12
+MAX_DURATION_MS = 0xFFFF
 COMMANDS = {
     "extend": b"\x01",
     "retract": b"\x02",
@@ -30,6 +31,16 @@ def bluetooth_address(value: str) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", value):
         raise argparse.ArgumentTypeError("expected a Bluetooth address such as 01:23:45:67:89:AB")
     return value.upper()
+
+
+def duration_ms(value: str) -> int:
+    try:
+        duration = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("duration must be an integer number of milliseconds") from error
+    if not 0 <= duration <= MAX_DURATION_MS:
+        raise argparse.ArgumentTypeError(f"duration must be between 0 and {MAX_DURATION_MS} ms")
+    return duration
 
 
 def find_fingerbot_adapter() -> str | None:
@@ -68,15 +79,21 @@ async def scan_devices(adapter: str, address: str | None) -> list[tuple[BLEDevic
 
 
 async def find_device(adapter: str, address: str | None) -> BLEDevice:
-    devices = await scan_devices(adapter, address)
-    if not devices:
+    bluez = {"adapter": adapter}
+    if address:
+        device = await BleakScanner.find_device_by_address(address, timeout=SCAN_SECONDS, bluez=bluez)
+    else:
+        device = await BleakScanner.find_device_by_filter(
+            lambda item, advertisement: "fgb"
+            in (advertisement.local_name or item.name or "").casefold(),
+            timeout=SCAN_SECONDS,
+            bluez=bluez,
+        )
+    if device is None:
         if address:
             raise ToebotError(f"device {address} was not found; check that it is powered and advertising")
         raise ToebotError("no Fingerbot advertising as FGB was found; pass its address with --device")
-    if len(devices) > 1:
-        found = ", ".join(device.address for device, _, _ in devices)
-        raise ToebotError(f"multiple Fingerbots found ({found}); choose one with --device")
-    return devices[0][0]
+    return device
 
 
 async def run(args: argparse.Namespace) -> None:
@@ -112,7 +129,19 @@ async def run(args: argparse.Namespace) -> None:
             raise ToebotError("Fingerbot characteristic does not support writes")
         response = "write" in characteristic.properties
 
-        if args.command == "get-battery":
+        if args.command == "exec":
+            retract_ms = args.retract_ms if args.retract_ms is not None else args.push_ms + 3
+            if retract_ms > MAX_DURATION_MS:
+                raise ToebotError(
+                    "default retract duration exceeds the 16-bit limit; use a shorter push or specify retract"
+                )
+            payload = b"\x03\x00" + struct.pack("<HHH", args.push_ms, args.hold_ms, retract_ms)
+            await client.write_gatt_char(characteristic, payload, response=response)
+            print(
+                f"Action sent: push {args.push_ms} ms, hold {args.hold_ms} ms, "
+                f"retract {retract_ms} ms to {device.address}"
+            )
+        elif args.command == "get-battery":
             if "read" not in characteristic.properties:
                 raise ToebotError("Fingerbot characteristic does not support reads")
             await client.write_gatt_char(characteristic, b"\x0a", response=response)
@@ -136,6 +165,28 @@ def main() -> int:
     commands.add_parser("discover", help="list nearby Fingerbots")
     for name in ("get-battery", *COMMANDS):
         commands.add_parser(name, help=f"{name.replace('-', ' ')} the Fingerbot")
+    execute = commands.add_parser("exec", help="run an action with explicit push, hold, and retract durations")
+    execute.add_argument(
+        "push_ms",
+        type=duration_ms,
+        metavar="PUSH_MS",
+        help="push duration in ms; 800 ms is a soft press, 1000 ms is a hard press",
+    )
+    execute.add_argument(
+        "hold_ms",
+        nargs="?",
+        type=duration_ms,
+        default=500,
+        metavar="HOLD_MS",
+        help="hold duration in ms (default: 500)",
+    )
+    execute.add_argument(
+        "retract_ms",
+        nargs="?",
+        type=duration_ms,
+        metavar="RETRACT_MS",
+        help="retract duration in ms (default: PUSH_MS + 3)",
+    )
 
     args = parser.parse_args()
     try:
