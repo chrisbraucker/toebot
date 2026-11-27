@@ -9,9 +9,8 @@ from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 
-# shortcut: assumes the firmware's service0010/char0011 suffixes are ATT handles; use UUID lookup if hardware disproves this.
-SERVICE_HANDLE = 0x0010
-CHARACTERISTIC_HANDLE = 0x0011
+# shortcut: treats the BlueZ path suffixes as ATT handles; use UUID lookup if another device layout disproves this.
+DEFAULT_GATT_PATH = "service0010/char0011"
 FINGERBOT_USB_PRODUCT = "FGB01-Dongle"
 SCAN_SECONDS = 10
 STATUS_SIZE = 12
@@ -41,6 +40,13 @@ def duration_ms(value: str) -> int:
     if not 0 <= duration <= MAX_DURATION_MS:
         raise argparse.ArgumentTypeError(f"duration must be between 0 and {MAX_DURATION_MS} ms")
     return duration
+
+
+def gatt_path(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"service([0-9a-fA-F]{4})/char([0-9a-fA-F]{4})", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected a path suffix such as service0010/char0011")
+    return int(match.group(1), 16), int(match.group(2), 16)
 
 
 def find_fingerbot_adapter() -> str | None:
@@ -112,16 +118,17 @@ async def run(args: argparse.Namespace) -> None:
 
     device = await find_device(adapter, args.device)
     async with BleakClient(device, bluez={"adapter": adapter}) as client:
-        service = client.services.get_service(SERVICE_HANDLE)
+        service_handle, characteristic_handle = args.gatt_path
+        service = client.services.get_service(service_handle)
         if service is None:
-            raise ToebotError(f"Fingerbot GATT service handle 0x{SERVICE_HANDLE:04x} was not found")
+            raise ToebotError(f"GATT service handle 0x{service_handle:04x} was not found")
         characteristic = next(
-            (item for item in service.characteristics if item.handle == CHARACTERISTIC_HANDLE),
+            (item for item in service.characteristics if item.handle == characteristic_handle),
             None,
         )
         if characteristic is None:
             raise ToebotError(
-                f"Fingerbot characteristic handle 0x{CHARACTERISTIC_HANDLE:04x} was not found"
+                f"GATT characteristic handle 0x{characteristic_handle:04x} was not found"
             )
 
         can_write = "write" in characteristic.properties or "write-without-response" in characteristic.properties
@@ -151,7 +158,7 @@ async def run(args: argparse.Namespace) -> None:
             battery, *_ = struct.unpack("<6H", status)
             if battery > 100:
                 raise ToebotError(f"invalid battery percentage: {battery}")
-            print(f"Battery: {battery}%")
+            print(battery if args.script else f"Battery: {battery}%")
         else:
             await client.write_gatt_char(characteristic, COMMANDS[args.command], response=response)
             print(f"{args.command} command sent to {device.address}")
@@ -161,9 +168,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Control a GL.iNet Fingerbot over its USB Bluetooth adapter.")
     parser.add_argument("--adapter", help="Bluetooth adapter (auto-detected from the USB product by default)")
     parser.add_argument("--device", type=bluetooth_address, help="Fingerbot Bluetooth address (otherwise scan for FGB)")
+    parser.add_argument(
+        "--gatt-path",
+        type=gatt_path,
+        default=gatt_path(DEFAULT_GATT_PATH),
+        metavar="serviceXXXX/charXXXX",
+        help=f"BlueZ GATT path suffix (default: {DEFAULT_GATT_PATH})",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("discover", help="list nearby Fingerbots")
-    for name in ("get-battery", *COMMANDS):
+    battery = commands.add_parser("get-battery", help="get the battery percentage")
+    battery.add_argument("-s", "--script", action="store_true", help="print only the percentage number")
+    for name in COMMANDS:
         commands.add_parser(name, help=f"{name.replace('-', ' ')} the Fingerbot")
     execute = commands.add_parser("exec", help="run an action with explicit push, hold, and retract durations")
     execute.add_argument(

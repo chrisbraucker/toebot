@@ -9,28 +9,24 @@ The host needs Python 3.10 or newer, BlueZ, and a running system D-Bus.
 
 ## Use
 
-The adapter is found from its USB product string by default; `--adapter` overrides it.
-Without `--device`, Toebot scans for a nearby device advertising a name containing `FGB`.
-The firmware uses BlueZ paths `service0010/char0011`; Toebot treats those suffixes as GATT handles, which still needs confirmation against the presser.
+Use `toebot [GLOBAL OPTIONS] COMMAND [ARGUMENTS]`.
+Each invocation accepts one subcommand.
 
-```sh
-.venv/bin/toebot discover
-.venv/bin/toebot get-battery
-.venv/bin/toebot extend
-.venv/bin/toebot retract
-.venv/bin/toebot press
-.venv/bin/toebot exec 800
-.venv/bin/toebot exec 1000 3000
-.venv/bin/toebot exec 800 500 900
-.venv/bin/toebot --device 01:23:45:67:89:AB discover
-.venv/bin/toebot --adapter hci1 --device 01:23:45:67:89:AB press
-```
+| Command       | Arguments                        | Function                                                                                                                                                              |
+|---------------|----------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `discover`    | None                             | Scan for 10 seconds and list matching devices with Bluetooth address, adapter, advertised name, and RSSI. By default, matches names containing `FGB`.                 |
+| `get-battery` | `-s`, `--script` (optional)      | Refresh the battery reading and print `Battery: N%`; with `-s` or `--script`, print only the integer `N` from 0 to 100.                                               |
+| `extend`      | None                             | Fully extend the actuator.                                                                                                                                            |
+| `retract`     | None                             | Fully retract the actuator.                                                                                                                                           |
+| `press`       | None                             | Run the Fingerbot's currently configured press action.                                                                                                                |
+| `exec`        | `PUSH_MS [HOLD_MS] [RETRACT_MS]` | Send a timed action. Push duration is required; hold defaults to 500 ms and retract defaults to push + 3 ms. An 800 ms push is a soft press; 1000 ms is a hard press. |
 
-`discover` lists matching devices with their Bluetooth address, adapter, advertised name, and signal strength.
-By default it lists devices advertising a name containing `FGB`; `--device` filters by address.
-Control commands stop scanning when the first match appears; use `--device` to select an address if multiple Fingerbots are nearby.
-Each invocation accepts one operation.
-`press` runs the Fingerbot's currently configured press action.
-`get-battery` asks the Fingerbot to refresh its status, then prints the reported battery percentage.
-`exec PUSH_MS [HOLD_MS] [RETRACT_MS]` sends an explicit timed action; hold defaults to 500 ms and retract defaults to push + 3 ms.
-An 800 ms push is a soft press, while a 1000 ms push is a hard press.
+Global options must appear before the subcommand.
+
+| Option                             | Function                                                                                                                                         |
+|------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
+| `--adapter hciN`                   | Select a Bluetooth adapter; by default Toebot detects the FGB01 USB adapter from its USB product string.                                         |
+| `--device ADDRESS`                 | Select or filter by Bluetooth address. If omitted, `discover` matches names containing `FGB` and control commands use the first matching device. |
+| `--gatt-path serviceXXXX/charXXXX` | Select the GATT service and characteristic handles; defaults to `service0010/char0011`.                                                          |
+
+Control commands stop scanning when their first match appears; use `--device` when multiple Fingerbots are nearby.
