@@ -1,8 +1,10 @@
 import argparse
 import asyncio
+import math
 import re
 import struct
 import sys
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
@@ -42,6 +44,16 @@ def duration_ms(value: str) -> int:
     return duration
 
 
+def timeout_seconds(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from error
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return timeout
+
+
 def gatt_path(value: str) -> tuple[int, int]:
     match = re.fullmatch(r"service([0-9a-fA-F]{4})/char([0-9a-fA-F]{4})", value)
     if not match:
@@ -66,7 +78,9 @@ def find_fingerbot_adapter() -> str | None:
     return matches[0] if matches else None
 
 
-async def scan_devices(adapter: str, address: str | None) -> list[tuple[BLEDevice, str | None, int]]:
+async def scan_devices(
+    adapter: str, address: str | None, timeout: float
+) -> list[tuple[BLEDevice, str | None, int]]:
     devices: dict[str, tuple[BLEDevice, str | None, int]] = {}
 
     def on_device(device: BLEDevice, advertisement) -> None:
@@ -79,7 +93,7 @@ async def scan_devices(adapter: str, address: str | None) -> list[tuple[BLEDevic
             devices[device.address.casefold()] = (device, name, advertisement.rssi)
 
     async with BleakScanner(on_device, bluez={"adapter": adapter}):
-        await asyncio.sleep(SCAN_SECONDS)
+        await asyncio.sleep(timeout)
 
     return list(devices.values())
 
@@ -102,13 +116,41 @@ async def find_device(adapter: str, address: str | None) -> BLEDevice:
     return device
 
 
+@asynccontextmanager
+async def connected_device(adapter: str, address: str | None, try_cached_path: bool):
+    if try_cached_path and address:
+        adapter_path = f"/org/bluez/{adapter}"
+        path = f"{adapter_path}/dev_{address.replace(':', '_')}"
+        device = BLEDevice(
+            address,
+            address,
+            {"path": path, "props": {"Adapter": adapter_path, "Alias": address}},
+        )
+        client = BleakClient(device, timeout=SCAN_SECONDS, bluez={"adapter": adapter})
+        try:
+            await client.connect()
+        except (BleakError, OSError, TimeoutError):
+            with suppress(BleakError, OSError, TimeoutError):
+                await client.disconnect()
+        else:
+            try:
+                yield device, client
+            finally:
+                await client.disconnect()
+            return
+
+    device = await find_device(adapter, address)
+    async with BleakClient(device, bluez={"adapter": adapter}) as client:
+        yield device, client
+
+
 async def run(args: argparse.Namespace) -> None:
     adapter = args.adapter or find_fingerbot_adapter()
     if not adapter:
         raise ToebotError(f"could not find the {FINGERBOT_USB_PRODUCT} Bluetooth adapter; pass --adapter hciN")
 
     if args.command == "discover":
-        devices = await scan_devices(adapter, args.device)
+        devices = await scan_devices(adapter, args.device, args.timeout)
         if not devices:
             print("No matching devices discovered.")
         for device, name, rssi in devices:
@@ -116,8 +158,9 @@ async def run(args: argparse.Namespace) -> None:
             print(f"Address: {device.address}  Adapter: {adapter}  Name: {display_name}  RSSI: {rssi} dBm")
         return
 
-    device = await find_device(adapter, args.device)
-    async with BleakClient(device, bluez={"adapter": adapter}) as client:
+    async with connected_device(
+        adapter, args.device, try_cached_path=bool(args.adapter and args.device)
+    ) as (device, client):
         service_handle, characteristic_handle = args.gatt_path
         service = client.services.get_service(service_handle)
         if service is None:
@@ -132,11 +175,11 @@ async def run(args: argparse.Namespace) -> None:
             )
 
         can_write = "write" in characteristic.properties or "write-without-response" in characteristic.properties
-        if not can_write:
+        if args.command != "get-press" and not can_write:
             raise ToebotError("Fingerbot characteristic does not support writes")
         response = "write" in characteristic.properties
 
-        if args.command == "exec":
+        if args.command in {"exec", "set-press"}:
             retract_ms = args.retract_ms if args.retract_ms is not None else args.push_ms + 3
             if retract_ms > MAX_DURATION_MS:
                 raise ToebotError(
@@ -145,20 +188,24 @@ async def run(args: argparse.Namespace) -> None:
             payload = b"\x03\x00" + struct.pack("<HHH", args.push_ms, args.hold_ms, retract_ms)
             await client.write_gatt_char(characteristic, payload, response=response)
             print(
-                f"Action sent: push {args.push_ms} ms, hold {args.hold_ms} ms, "
+                f"{args.command}: push {args.push_ms} ms, hold {args.hold_ms} ms, "
                 f"retract {retract_ms} ms to {device.address}"
             )
-        elif args.command == "get-battery":
+        elif args.command in {"get-battery", "get-press"}:
             if "read" not in characteristic.properties:
                 raise ToebotError("Fingerbot characteristic does not support reads")
-            await client.write_gatt_char(characteristic, b"\x0a", response=response)
+            if args.command == "get-battery":
+                await client.write_gatt_char(characteristic, b"\x0a", response=response)
             status = await client.read_gatt_char(characteristic)
             if len(status) != STATUS_SIZE:
                 raise ToebotError(f"expected {STATUS_SIZE} status bytes, received {len(status)}")
-            battery, *_ = struct.unpack("<6H", status)
-            if battery > 100:
-                raise ToebotError(f"invalid battery percentage: {battery}")
-            print(battery if args.script else f"Battery: {battery}%")
+            battery, push_ms, hold_ms, retract_ms, *_ = struct.unpack("<6H", status)
+            if args.command == "get-press":
+                print(f"Press: push {push_ms} ms, hold {hold_ms} ms, retract {retract_ms} ms")
+            else:
+                if battery > 100:
+                    raise ToebotError(f"invalid battery percentage: {battery}")
+                print(battery if args.script else f"Battery: {battery}%")
         else:
             await client.write_gatt_char(characteristic, COMMANDS[args.command], response=response)
             print(f"{args.command} command sent to {device.address}")
@@ -176,33 +223,45 @@ def main() -> int:
         help=f"BlueZ GATT path suffix (default: {DEFAULT_GATT_PATH})",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("discover", help="list nearby Fingerbots")
+    discover = commands.add_parser("discover", help="list nearby Fingerbots")
+    discover.add_argument(
+        "-t",
+        "--timeout",
+        type=timeout_seconds,
+        default=SCAN_SECONDS,
+        metavar="SECONDS",
+        help="scan duration in seconds (default: 10)",
+    )
     battery = commands.add_parser("get-battery", help="get the battery percentage")
     battery.add_argument("-s", "--script", action="store_true", help="print only the percentage number")
     for name in COMMANDS:
-        commands.add_parser(name, help=f"{name.replace('-', ' ')} the Fingerbot")
-    execute = commands.add_parser("exec", help="run an action with explicit push, hold, and retract durations")
-    execute.add_argument(
-        "push_ms",
-        type=duration_ms,
-        metavar="PUSH_MS",
-        help="push duration in ms; 800 ms is a soft press, 1000 ms is a hard press",
-    )
-    execute.add_argument(
-        "hold_ms",
-        nargs="?",
-        type=duration_ms,
-        default=500,
-        metavar="HOLD_MS",
-        help="hold duration in ms (default: 500)",
-    )
-    execute.add_argument(
-        "retract_ms",
-        nargs="?",
-        type=duration_ms,
-        metavar="RETRACT_MS",
-        help="retract duration in ms (default: PUSH_MS + 3)",
-    )
+        help_text = "run the configured press action" if name == "press" else f"{name} the Fingerbot"
+        commands.add_parser(name, help=help_text)
+    execute = commands.add_parser("exec", help="run a press with explicit push, hold, and retract timings")
+    set_press = commands.add_parser("set-press", help="set and run the press action with explicit timings")
+    for action_parser in (execute, set_press):
+        action_parser.add_argument(
+            "push_ms",
+            type=duration_ms,
+            metavar="PUSH_MS",
+            help="push duration in ms; 800 ms is a soft press, 1000 ms is a hard press",
+        )
+        action_parser.add_argument(
+            "hold_ms",
+            nargs="?",
+            type=duration_ms,
+            default=500,
+            metavar="HOLD_MS",
+            help="hold duration in ms (default: 500)",
+        )
+        action_parser.add_argument(
+            "retract_ms",
+            nargs="?",
+            type=duration_ms,
+            metavar="RETRACT_MS",
+            help="retract duration in ms (default: PUSH_MS + 3)",
+        )
+    commands.add_parser("get-press", help="read the configured press timings from the device")
 
     args = parser.parse_args()
     try:
