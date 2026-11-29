@@ -44,6 +44,22 @@ def duration_ms(value: str) -> int:
     return duration
 
 
+def runtime_ms(value: str) -> int:
+    try:
+        runtime = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("runtime must be an integer number of milliseconds") from error
+    if runtime < 0:
+        raise argparse.ArgumentTypeError("runtime must be zero or more milliseconds")
+    try:
+        runtime_seconds = runtime / 1000
+    except OverflowError as error:
+        raise argparse.ArgumentTypeError("runtime is too large") from error
+    if not math.isfinite(runtime_seconds):
+        raise argparse.ArgumentTypeError("runtime is too large")
+    return runtime
+
+
 def timeout_seconds(value: str) -> float:
     try:
         timeout = float(value)
@@ -179,7 +195,14 @@ async def run(args: argparse.Namespace) -> None:
             raise ToebotError("Fingerbot characteristic does not support writes")
         response = "write" in characteristic.properties
 
-        if args.command in {"exec", "set-press"}:
+        if args.command in {"extend", "retract"}:
+            try:
+                await client.write_gatt_char(characteristic, COMMANDS[args.command], response=response)
+                await asyncio.sleep(args.runtime_ms / 1000)
+            finally:
+                await client.write_gatt_char(characteristic, b"\x00", response=response)
+            print(f"{args.command.capitalize()} command stopped after {args.runtime_ms} ms on {device.address}")
+        elif args.command in {"exec", "set-press"}:
             retract_ms = args.retract_ms if args.retract_ms is not None else args.push_ms + 3
             if retract_ms > MAX_DURATION_MS:
                 raise ToebotError(
@@ -235,8 +258,19 @@ def main() -> int:
     battery = commands.add_parser("get-battery", help="get the battery percentage")
     battery.add_argument("-s", "--script", action="store_true", help="print only the percentage number")
     for name in COMMANDS:
-        help_text = "run the configured press action" if name == "press" else f"{name} the Fingerbot"
-        commands.add_parser(name, help=help_text)
+        if name in {"extend", "retract"}:
+            direction = commands.add_parser(name, help=f"{name} for the requested runtime, then stop")
+            direction.add_argument(
+                "runtime_ms",
+                nargs="?",
+                type=runtime_ms,
+                default=1100,
+                metavar="RUNTIME_MS",
+                help=f"{name} runtime in ms before sending stop (default: 1100)",
+            )
+        else:
+            help_text = "run the configured press action" if name == "press" else f"{name} the Fingerbot"
+            commands.add_parser(name, help=help_text)
     execute = commands.add_parser("exec", help="run a press with explicit push, hold, and retract timings")
     set_press = commands.add_parser("set-press", help="set and run the press action with explicit timings")
     for action_parser in (execute, set_press):
